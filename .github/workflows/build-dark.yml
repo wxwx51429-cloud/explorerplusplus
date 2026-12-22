@@ -1,0 +1,72 @@
+name: Build Dark Win11
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dark-win11
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release / x64
+    runs-on: windows-2022
+    steps:
+      - name: Check out build files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build-files
+
+      - name: Clone upstream Explorer++
+        shell: pwsh
+        run: |
+          git clone https://github.com/derceg/explorerplusplus.git src
+          git -C src checkout f955bf46761085f3f5b1cf1c8c961ecc0b08f530
+          git -C src submodule update --init --recursive
+          git -C src apply ../build-files/explorerpp-dark-win11.patch
+          git -C src status --porcelain
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-Release-x64-${{ hashFiles('src/vcpkg.json', 'src/vcpkg-configuration.json') }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-Release-x64-${{ hashFiles('src/vcpkg.json', 'src/vcpkg-configuration.json') }}
+
+      - name: Bootstrap vcpkg
+        working-directory: src
+        run: Explorer++/ThirdParty/vcpkg/bootstrap-vcpkg.bat
+
+      - name: Build
+        working-directory: src
+        run: |
+          msbuild `
+            Explorer++/Explorer++.sln `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:ExplorerPlusPlusReleaseChannel=dev `
+            /p:ExplorerPlusPlusBuildVersion=0 `
+            /v:minimal
+
+      - name: Run tests
+        working-directory: src
+        run: ./.github/run_tests.ps1 -Configuration 'Release' -Platform 'x64'
+
+      - name: Package artifacts
+        working-directory: src
+        run: ./.github/package.ps1 -Configuration 'Release' -Platform 'x64'
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ExplorerPlusPlus.DarkWin11.Release.x64
+          path: src/artifacts
+          if-no-files-found: error
