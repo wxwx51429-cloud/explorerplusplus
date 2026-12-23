@@ -26,6 +26,7 @@ jobs:
           git -C src checkout f955bf46761085f3f5b1cf1c8c961ecc0b08f530
           git -C src submodule update --init --recursive
           git -C src apply ../build-files/explorerpp-dark-win11.patch
+          git -C src apply ../build-files/explorerpp-win11-25h2-commandbar-v2.patch
           git -C src status --porcelain
 
       - name: Add MSBuild to PATH
