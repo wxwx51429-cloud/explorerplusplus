@@ -1,0 +1,300 @@
+diff --git a/Explorer++/Explorer++/BrowserViewImpl.cpp b/Explorer++/Explorer++/BrowserViewImpl.cpp
+index f96edba..4a68089 100644
+--- a/Explorer++/Explorer++/BrowserViewImpl.cpp
++++ b/Explorer++/Explorer++/BrowserViewImpl.cpp
+@@ -34,8 +34,58 @@
+ #include "../Helper/ProcessHelper.h"
+ #include "../Helper/WindowHelper.h"
+ #include "../Helper/WindowLayoutBatch.h"
++#include <cstring>
+ #include <ranges>
+ 
++namespace
++{
++
++// Creates a fully transparent icon. Used as the small (title bar) class icon so the
++// application icon only appears at entry points (taskbar/Alt+Tab via the large icon,
++// shortcuts and the executable itself), matching the Windows 11 Explorer title bar,
++// which shows no application icon in the caption.
++HICON CreateTransparentIcon(int width, int height)
++{
++	BITMAPINFO bitmapInfo = {};
++	bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++	bitmapInfo.bmiHeader.biWidth = width;
++	bitmapInfo.bmiHeader.biHeight = height;
++	bitmapInfo.bmiHeader.biPlanes = 1;
++	bitmapInfo.bmiHeader.biBitCount = 32;
++	bitmapInfo.bmiHeader.biCompression = BI_RGB;
++
++	void *bits = nullptr;
++	wil::unique_hbitmap colorBitmap(
++		CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0));
++
++	if (!colorBitmap || !bits)
++	{
++		return nullptr;
++	}
++
++	// All-zero ARGB pixels: fully transparent.
++	std::memset(bits, 0, static_cast<size_t>(width) * height * 4);
++
++	// For a fully transparent icon the mask is required; a set mask bit means the
++	// corresponding pixel is transparent. Monochrome scanlines are word-aligned.
++	const int maskStride = ((width + 15) / 16) * 2;
++	std::vector<BYTE> maskBits(static_cast<size_t>(maskStride) * height, 0xFF);
++	wil::unique_hbitmap maskBitmap(CreateBitmap(width, height, 1, 1, maskBits.data()));
++
++	if (!maskBitmap)
++	{
++		return nullptr;
++	}
++
++	ICONINFO iconInfo = {};
++	iconInfo.fIcon = true;
++	iconInfo.hbmColor = colorBitmap.get();
++	iconInfo.hbmMask = maskBitmap.get();
++	return CreateIconIndirect(&iconInfo);
++}
++
++} // namespace
++
+ BrowserViewImpl::BrowserViewImpl(BrowserWindow *browser, const RECT &bounds,
+ 	const PanelSizes &layoutSizes, AppServices *appServices) :
+ 	BrowserView(CreateBrowserWindow(bounds)),
+@@ -117,8 +167,18 @@ ATOM BrowserViewImpl::RegisterBrowserWindowClass(HINSTANCE instance)
+ 	windowClass.hInstance = instance;
+ 	windowClass.hIcon = static_cast<HICON>(LoadImage(instance, MAKEINTRESOURCE(IDI_MAIN),
+ 		IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+-	windowClass.hIconSm = static_cast<HICON>(LoadImage(instance, MAKEINTRESOURCE(IDI_MAIN),
+-		IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
++	// Small icon is what the caption/title bar shows. Keep it transparent so the
++	// ring icon only shows at entry points; the large icon above still covers
++	// taskbar and Alt+Tab. Fall back to the main icon if creation fails.
++	windowClass.hIconSm = CreateTransparentIcon(GetSystemMetrics(SM_CXSMICON),
++		GetSystemMetrics(SM_CYSMICON));
++
++	if (!windowClass.hIconSm)
++	{
++		windowClass.hIconSm = static_cast<HICON>(LoadImage(instance, MAKEINTRESOURCE(IDI_MAIN),
++			IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
++			LR_DEFAULTCOLOR));
++	}
+ 	windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
+ 	windowClass.hbrBackground = nullptr;
+ 	windowClass.lpszMenuName = nullptr;
+diff --git a/Explorer++/Explorer++/MainToolbar.cpp b/Explorer++/Explorer++/MainToolbar.cpp
+index 17d9dbb..1c5b090 100644
+--- a/Explorer++/Explorer++/MainToolbar.cpp
++++ b/Explorer++/Explorer++/MainToolbar.cpp
+@@ -14,6 +14,7 @@
+ #include "MainToolbarView.h"
+ #include "NavigationHelper.h"
+ #include "PopupMenuView.h"
++#include "SortGroupMenu.h"
+ #include "ResourceLoader.h"
+ #include "ShellBrowser/NavigationEvents.h"
+ #include "ShellBrowser/ShellBrowser.h"
+@@ -38,31 +39,38 @@ namespace
+ const int TOOLBAR_IMAGE_SIZE_SMALL = 16;
+ const int TOOLBAR_IMAGE_SIZE_LARGE = 24;
+ 
++// Default layout follows the real Windows 11 25H2 Explorer command bar:
++// New (text) | Cut/Copy/Paste/Rename/Delete (icon only) | Sort/View/Filter
++// (text dropdowns) | remaining Explorer++ functions (icon only, kept so no
++// function is removed). Navigation stays first until it can move to the
++// address row; users can still customize the toolbar.
+ constexpr MainToolbarButtonId DEFAULT_TOOLBAR_BUTTONS[] = {
+ 	MainToolbarButtonId::Back,
+ 	MainToolbarButtonId::Forward,
+ 	MainToolbarButtonId::Up,
+ 	MainToolbarButtonId::Separator,
+-	MainToolbarButtonId::Folders,
++	MainToolbarButtonId::NewFolder,
+ 	MainToolbarButtonId::Separator,
+ 	MainToolbarButtonId::Cut,
+ 	MainToolbarButtonId::Copy,
+ 	MainToolbarButtonId::Paste,
++	MainToolbarButtonId::Rename,
+ 	MainToolbarButtonId::Delete,
+-	MainToolbarButtonId::DeletePermanently,
+-	MainToolbarButtonId::Properties,
+-	MainToolbarButtonId::Search,
+ 	MainToolbarButtonId::Separator,
+-	MainToolbarButtonId::NewFolder,
++	MainToolbarButtonId::Sort,
++	MainToolbarButtonId::Views,
++	MainToolbarButtonId::Filter,
++	MainToolbarButtonId::Separator,
+ 	MainToolbarButtonId::CopyTo,
+ 	MainToolbarButtonId::MoveTo,
+-	MainToolbarButtonId::Separator,
+-	MainToolbarButtonId::Views,
+-	MainToolbarButtonId::OpenCommandPrompt,
++	MainToolbarButtonId::Properties,
+ 	MainToolbarButtonId::Refresh,
+-	MainToolbarButtonId::Separator,
++	MainToolbarButtonId::Search,
++	MainToolbarButtonId::Folders,
+ 	MainToolbarButtonId::AddBookmark,
+ 	MainToolbarButtonId::Bookmarks,
++	MainToolbarButtonId::OpenCommandPrompt,
++	MainToolbarButtonId::DeletePermanently,
+ };
+ 
+ struct ButtonIconMapping
+@@ -95,6 +103,9 @@ constexpr auto BUTTON_ICON_MAPPINGS = std::to_array<ButtonIconMapping>({
+ 	{ MainToolbarButtonId::SplitFile, Icon::SplitFiles },
+ 	{ MainToolbarButtonId::MergeFiles, Icon::MergeFiles },
+ 	{ MainToolbarButtonId::CloseTab, Icon::CloseTab },
++	{ MainToolbarButtonId::Sort, Icon::SelectColumns },
++	{ MainToolbarButtonId::Filter, Icon::Filter },
++	{ MainToolbarButtonId::Rename, Icon::Rename },
+ });
+ 
+ // There should be an icon for each button. Note that the MainToolbarButtonId enum contains one
+@@ -141,8 +152,12 @@ public:
+ 
+ 	bool ShouldShowText() const override
+ 	{
+-		// By default, main toolbar buttons will only display an icon.
+-		return false;
++		// Windows 11 25H2 command bar: only New/Sort/View/Filter carry text;
++		// the Cut/Copy/Paste/Rename/Delete group is icon only.
++		return m_buttonId == MainToolbarButtonId::NewFolder
++			|| m_buttonId == MainToolbarButtonId::Sort
++			|| m_buttonId == MainToolbarButtonId::Views
++			|| m_buttonId == MainToolbarButtonId::Filter;
+ 	}
+ 
+ 	std::optional<int> GetImageIndex() const override
+@@ -357,11 +372,6 @@ public:
+ 			std::bind(&MainToolbarFoldersButton::OnShowFoldersUpdated, this)));
+ 	}
+ 
+-	bool ShouldShowText() const override
+-	{
+-		return true;
+-	}
+-
+ 	bool IsChecked() const override
+ 	{
+ 		return m_config->showFolders.get();
+@@ -405,6 +415,34 @@ private:
+ 	const AcceleratorManager *const m_acceleratorManager;
+ };
+ 
++
++class MainToolbarSortButton : public MainToolbarButton
++{
++public:
++	MainToolbarSortButton(int imageIndex, BrowserWindow *browser,
++		const AcceleratorManager *acceleratorManager, const ResourceLoader *resourceLoader) :
++		MainToolbarButton(MainToolbarButtonId::Sort, imageIndex, browser, resourceLoader),
++		m_acceleratorManager(acceleratorManager)
++	{
++	}
++
++	bool IsDropDownButton() const override
++	{
++		return true;
++	}
++
++	MenuFactory MaybeGetMenuFactory() const override
++	{
++		return [this](MenuView *menuView)
++		{
++			return std::make_unique<SortGroupMenu>(menuView, m_acceleratorManager, m_browser,
++				SortGroupMenu::Mode::Sort, m_resourceLoader);
++		};
++	}
++
++private:
++	const AcceleratorManager *const m_acceleratorManager;
++};
+ }
+ 
+ MainToolbar::MainToolbar(MainToolbarView *view,
+@@ -566,6 +604,10 @@ std::unique_ptr<ToolbarButton> MainToolbar::CreateButtonForId(MainToolbarButtonI
+ 		return std::make_unique<MainToolbarViewsButton>(imageIndex, m_browser,
+ 			m_appServices->GetAcceleratorManager(), m_resourceLoader);
+ 
++	case MainToolbarButtonId::Sort:
++		return std::make_unique<MainToolbarSortButton>(imageIndex, m_browser,
++			m_appServices->GetAcceleratorManager(), m_resourceLoader);
++
+ 	default:
+ 		return std::make_unique<MainToolbarButton>(buttonId, imageIndex, m_browser,
+ 			m_resourceLoader);
+@@ -793,6 +835,18 @@ std::wstring GetButtonText(MainToolbarButtonId buttonId, const ResourceLoader *r
+ 	case MainToolbarButtonId::CloseTab:
+ 		stringId = IDS_TOOLBAR_CLOSE_TAB;
+ 		break;
++
++	case MainToolbarButtonId::Sort:
++		stringId = IDS_VIEW_SORTBY;
++		break;
++
++	case MainToolbarButtonId::Filter:
++		stringId = IDS_VIEW_FILTER_POPUP;
++		break;
++
++	case MainToolbarButtonId::Rename:
++		stringId = IDS_FILE_RENAME;
++		break;
+ 	}
+ 
+ 	CHECK(stringId);
+@@ -872,6 +926,17 @@ UINT GetCommandIdForButton(MainToolbarButtonId buttonId)
+ 	case MainToolbarButtonId::Views:
+ 		return IDM_CYCLE_VIEW;
+ 
++	case MainToolbarButtonId::Sort:
++		// Dropdown-only button (SortGroupMenu); command id only drives the
++		// enabled state, matching Views.
++		return IDM_CYCLE_VIEW;
++
++	case MainToolbarButtonId::Filter:
++		return IDM_FILTER_FILTERRESULTS;
++
++	case MainToolbarButtonId::Rename:
++		return IDM_FILE_RENAME;
++
+ 	case MainToolbarButtonId::Separator:
+ 		// This is a valid enum value, but isn't a valid ID for a button. Doing nothing here
+ 		// will result in the LOG() statement below being triggered.
+diff --git a/Explorer++/Explorer++/MainToolbarButtonId.h b/Explorer++/Explorer++/MainToolbarButtonId.h
+index 4430256..db4ea18 100644
+--- a/Explorer++/Explorer++/MainToolbarButtonId.h
++++ b/Explorer++/Explorer++/MainToolbarButtonId.h
+@@ -34,12 +34,15 @@ enum class MainToolbarButtonId
+ 	DeletePermanently = 45022,
+ 	SplitFile = 45023,
+ 	MergeFiles = 45024,
+-	CloseTab = 45025
++	CloseTab = 45025,
++	Sort = 45026,
++	Filter = 45027,
++	Rename = 45028
+ };
+ 
+ template <>
+ struct magic_enum::customize::enum_range<MainToolbarButtonId>
+ {
+ 	static constexpr int min = 45001;
+-	static constexpr int max = 45025;
++	static constexpr int max = 45028;
+ };
+diff --git a/Explorer++/Explorer++/MainToolbarStorage.cpp b/Explorer++/Explorer++/MainToolbarStorage.cpp
+index ee5830e..e4a6ae0 100644
+--- a/Explorer++/Explorer++/MainToolbarStorage.cpp
++++ b/Explorer++/Explorer++/MainToolbarStorage.cpp
+@@ -45,6 +45,9 @@ const ToolbarButtonMapping::value_type g_xmlButtonMappingValues[] = {
+ 	{ MainToolbarButtonId::SplitFile, L"Split File" },
+ 	{ MainToolbarButtonId::MergeFiles, L"Merge Files" },
+ 	{ MainToolbarButtonId::CloseTab, L"Close Tab" },
++	{ MainToolbarButtonId::Sort, L"Sort" },
++	{ MainToolbarButtonId::Filter, L"Filter" },
++	{ MainToolbarButtonId::Rename, L"Rename" },
+ 
+ 	{ MainToolbarButtonId::Separator, L"Separator" },
+ };
